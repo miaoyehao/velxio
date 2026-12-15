@@ -31,6 +31,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Pin npm 11 (Node 22's npm 10.9 crashes on this tree)
+        run: npm install -g npm@11
       - uses: astral-sh/setup-uv@v5
       - name: Python 3.12 runtime + backend venv
         run: |
@@ -82,6 +84,11 @@ jobs:
     runs-on: [self-hosted, macOS]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Pin npm 11
+        run: npm install -g npm@11
       - name: Frontend build
         working-directory: frontend
         run: |
