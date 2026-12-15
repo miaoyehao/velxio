@@ -181,6 +181,19 @@ def install(on_line: Callable[[str], None] | None = None) -> tuple[bool, str]:
     if rc != 0:
         return False, "ESP-IDF install.sh failed"
 
+    # cmake and ninja are "on_request" tools: install.sh does not fetch them,
+    # but the backend's ESP-IDF build env expects both under IDF_TOOLS_PATH.
+    if on_line:
+        on_line("[core] Installing cmake + ninja ...")
+    venv_py = next((tools / "python_env").glob("idf*_env/bin/python"), None)
+    py = str(venv_py) if venv_py else sys.executable
+    rc = _run(
+        [py, str(idf / "tools" / "idf_tools.py"), "install", "cmake", "ninja"],
+        idf, env, on_line,
+    )
+    if rc != 0:
+        return False, "installing cmake/ninja failed"
+
     if not (core / "cores" / "esp32").is_dir():
         if on_line:
             on_line("[core] Cloning arduino-esp32 %s ..." % CORE_VERSION)
