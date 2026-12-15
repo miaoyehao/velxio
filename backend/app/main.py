@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 import asyncio
 from contextlib import asynccontextmanager
@@ -10,16 +11,22 @@ logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(messag
 if sys.platform == 'win32':
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-from fastapi.responses import JSONResponse
-from fastapi import FastAPI
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import compile, compile_chip, compile_rom, flash, intellisense, libraries, micropython_libs
 from app.core.config import settings
 from app.core.hooks import run_lifespan_startup
 from app.core.hooks import health_detail, health_probe
+from app.services.stm32_oss import register_stm32_oss
 
 logger = logging.getLogger(__name__)
+
+# OSS STM32 lane (libqemu-arm + stm32_worker.py). The Pro overlay normally
+# registers this; without it the route would ignore start_stm32 entirely.
+register_stm32_oss()
 
 
 def _asyncio_exception_handler(loop: asyncio.AbstractEventLoop, context: dict) -> None:
@@ -159,6 +166,10 @@ except ImportError:
 
 @app.get("/")
 def root():
+    static_dir = os.environ.get("VELXIO_STATIC_DIR", "")
+    index = os.path.join(static_dir, "index.html") if static_dir else ""
+    if index and os.path.isfile(index):
+        return FileResponse(index)
     return {
         "message": "Arduino Emulator API",
         "version": "1.0.0",
@@ -191,3 +202,27 @@ def health_libcache():
     detail = health_detail()
     return detail if detail is not None else {"status": "healthy", "overlay": "oss"}
 
+
+
+# ── Optional static SPA (self-contained desktop build) ───────────────────────
+# When VELXIO_STATIC_DIR points at the built frontend, this process serves the
+# SPA and the API/WebSocket on one port. The normal dev deployment leaves the
+# variable unset and keeps using Vite.
+_static_dir = os.environ.get("VELXIO_STATIC_DIR", "")
+if _static_dir and os.path.isdir(_static_dir):
+    _assets = os.path.join(_static_dir, "assets")
+    if os.path.isdir(_assets):
+        app.mount("/assets", StaticFiles(directory=_assets), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def spa_static(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404)
+        root = os.path.realpath(_static_dir)
+        target = os.path.realpath(os.path.join(root, full_path))
+        if full_path and target.startswith(root + os.sep) and os.path.isfile(target):
+            return FileResponse(target)
+        index = os.path.join(root, "index.html")
+        if os.path.isfile(index):
+            return FileResponse(index)
+        raise HTTPException(status_code=404)

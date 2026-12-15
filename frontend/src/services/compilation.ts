@@ -92,6 +92,7 @@ interface CompileStartResponse {
 export type CompileStage =
   | 'queued'
   | 'preparing'
+  | 'installing-core'
   | 'compiling'
   | 'linking'
   | 'packaging'

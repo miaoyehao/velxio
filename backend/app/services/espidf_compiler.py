@@ -6098,6 +6098,9 @@ class ESPIDFCompiler:
                 # so the tools/*/*/bin glob below misses them; add explicitly.
                 for tool_dir in Path(tools_path).glob('tools/cmake/*/bin'):
                     extra_paths.append(str(tool_dir))
+                # macOS installs CMake as a .app bundle: <ver>/CMake.app/Contents/bin.
+                for tool_dir in Path(tools_path).glob('tools/cmake/*/CMake.app/Contents/bin'):
+                    extra_paths.append(str(tool_dir))
                 for tool_dir in Path(tools_path).glob('tools/ninja/*'):
                     if tool_dir.is_dir():
                         extra_paths.append(str(tool_dir))

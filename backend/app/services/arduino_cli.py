@@ -393,6 +393,8 @@ class ArduinoCLIService:
     CORE_URLS: dict[str, str] = {
         "rp2040:rp2040": "https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json",
         "esp32:esp32": "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
+        # STM32duino — the boards the STM32 QEMU lane compiles for.
+        "STMicroelectronics:stm32": "https://github.com/stm32duino/BoardManagerFiles/raw/main/package_stmicroelectronics_index.json",
         # Spence Konde's ATTinyCore — needed for ATtiny85 FQBNs like
         #   ATTinyCore:avr:attinyx5:chip=85,clock=internal16mhz
         # Without it arduino-cli reports
@@ -411,6 +413,7 @@ class ArduinoCLIService:
         "rp2040": "rp2040:rp2040",
         "mbed_rp2040": "arduino:mbed_rp2040",
         "esp32": "esp32:esp32",
+        "STMicroelectronics:stm32": "STMicroelectronics:stm32",
     }
 
     # Version pins for `arduino-cli core install`.  Keyed by core ID; if a core
@@ -430,7 +433,10 @@ class ArduinoCLIService:
         # wherever a core is installed so a fresh install is seen immediately.
         self._installed_cores: str | None = None
         self._ensure_board_urls()
-        self._ensure_core_installed()
+        # Cores are installed on first use, not at startup: a fresh Mac would
+        # otherwise block the server (and show no progress) while arduino-cli
+        # downloads the AVR toolchain. ensure_core_for_board() reports progress
+        # into the compile overlay instead.
 
     def _all_core_urls(self) -> dict[str, str]:
         """Built-in cores plus whatever an overlay registered."""
@@ -498,12 +504,15 @@ class ArduinoCLIService:
                         capture_output=True, text=True
                     )
 
-            # Refresh index so new cores are discoverable
-            print("[arduino-cli] Updating core index...")
-            subprocess.run(
-                [self.cli_path, "core", "update-index"],
-                capture_output=True, text=True
-            )
+            # Refresh index so new cores are discoverable. A self-contained
+            # desktop bundle ships the cores in the user's Arduino15 and sets
+            # VELXIO_SKIP_CORE_INDEX=1, so startup does not wait on the network.
+            if os.environ.get("VELXIO_SKIP_CORE_INDEX") != "1":
+                print("[arduino-cli] Updating core index...")
+                subprocess.run(
+                    [self.cli_path, "core", "update-index"],
+                    capture_output=True, text=True
+                )
             self._registered_urls = existing | wanted
         except Exception as e:
             print(f"Warning: Could not configure board URLs: {e}")
@@ -562,17 +571,30 @@ class ArduinoCLIService:
                 return False  # unknown: let the caller try to install
         return core_id in self._installed_cores
 
-    async def ensure_core_for_board(self, fqbn: str) -> dict:
+    async def ensure_core_for_board(self, fqbn: str, progress_callback=None) -> dict:
         """
         Auto-install the core required by a board FQBN if not present.
         Returns status dict with install log.
+
+        `progress_callback`, when given, receives the install output line by
+        line (download sizes / percentages) so the compile overlay can show a
+        real progress bar instead of an unexplained wait on first use.
         """
         core_id = self._core_id_for_fqbn(fqbn)
         if core_id is None:
-            # Built-in core (arduino:avr) — should already be there
-            return {"needed": False, "installed": True, "core_id": None, "log": ""}
+            # AVR is bundled by neither the lean app nor a fresh machine:
+            # install it on the first compile instead of blocking startup.
+            if fqbn.startswith("arduino:avr"):
+                core_id = "arduino:avr"
+            else:
+                return {"needed": False, "installed": True, "core_id": None, "log": ""}
 
-        if self._is_core_installed(core_id):
+        if progress_callback:
+            progress_callback("[core] checking\n")
+
+        if await asyncio.to_thread(self._is_core_installed, core_id):
+            if progress_callback:
+                progress_callback("[core] ready\n")
             return {"needed": False, "installed": True, "core_id": core_id, "log": ""}
 
         # The service is built when compile.py is imported, which is before an
@@ -591,20 +613,48 @@ class ArduinoCLIService:
 
         self._installed_cores = None  # a core is about to appear
 
-        def _install():
-            return subprocess.run(
-                [self.cli_path, "core", "install", install_spec],
-                capture_output=True, text=True
+        if progress_callback:
+            progress_callback(
+                f"[core] Installing {install_spec} — first use, downloading the toolchain\n"
             )
 
-        result = await asyncio.to_thread(_install)
-        log = result.stdout + "\n" + result.stderr
+        def _install():
+            proc = subprocess.Popen(
+                [self.cli_path, "core", "install", install_spec],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=0,
+            )
+            parts: list[str] = []
+            pending = ""
+            while True:
+                chunk = proc.stdout.read(4096) if proc.stdout else ""
+                if not chunk:
+                    break
+                parts.append(chunk)
+                pending += chunk
+                while True:
+                    n = pending.find("\n")
+                    r = pending.find("\r")
+                    idx = n if n >= 0 else r
+                    if r >= 0 and (idx < 0 or r < idx):
+                        idx = r
+                    if idx < 0:
+                        break
+                    line, pending = pending[:idx], pending[idx + 1:]
+                    if progress_callback and line.strip():
+                        progress_callback(line.strip() + "\n")
+            if pending.strip() and progress_callback:
+                progress_callback(pending.strip() + "\n")
+            proc.wait()
+            return proc.returncode, "".join(parts)
 
-        if result.returncode == 0:
+        returncode, log = await asyncio.to_thread(_install)
+
+        if returncode == 0:
             print(f"[arduino-cli] Core {core_id} installed successfully")
             return {"needed": True, "installed": True, "core_id": core_id, "log": log.strip()}
         else:
-            print(f"[arduino-cli] Failed to install core {core_id}: {result.stderr}")
+            print(f"[arduino-cli] Failed to install core {core_id}: {log[-500:]}")
             return {"needed": True, "installed": False, "core_id": core_id, "log": log.strip()}
 
     async def get_setup_status(self) -> dict:

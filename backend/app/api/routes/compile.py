@@ -310,6 +310,13 @@ def _build_identity(board_fqbn: str) -> str:
 #      constant, from the second build of a given target onwards.
 
 _NINJA_PROGRESS_RE = re.compile(r"^\s*\[(\d+)/(\d+)\]")
+# arduino-cli download lines, e.g. "arduino:avr-gcc ... 12.3 MiB / 32.1 MiB"
+_DOWNLOAD_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*([KMG]i?B)\s*/\s*(\d+(?:\.\d+)?)\s*([KMG]i?B)"
+)
+_PERCENT_RE = re.compile(r"(\d{1,3})%")
+_DOWNLOAD_UNITS = {"B": 1, "KB": 1000, "KIB": 1024, "MB": 1000**2,
+                   "MIB": 1024**2, "GB": 1000**3, "GIB": 1024**3}
 
 # Seed estimates, in seconds, until the EMA has seen a real build. Deliberately
 # on the pessimistic side: a bar that arrives early reads as fast, one that
@@ -355,6 +362,67 @@ def _scan_progress(line: str, job: dict[str, Any]) -> None:
     Cheap enough to run per line: one regex against the head of the string,
     then a few substring checks on the phase keywords.
     """
+    # Core install output (first use on a fresh machine). The marker line is
+    # emitted by arduino_cli.ensure_core_for_board(); until "[core] done" the
+    # raw lines are download progress, not build output.
+    if line.startswith("[core] checking"):
+        # The core-list probe can take a while on a cold machine; show an
+        # indeterminate "installing" state instead of elapsed fake progress.
+        job["core_phase"] = True
+        job["stage"] = "installing-core"
+        job["estimate_s"] = None
+        job["progress"] = None
+        return
+    if line.startswith("[core] ready"):
+        job["core_phase"] = False
+        job["stage"] = "preparing"
+        return
+    if line.startswith("[core] done"):
+        job["core_phase"] = False
+        job["core_base"] = 0.35
+        job["progress"] = max(float(job.get("progress") or 0.0), 0.35)
+        job["stage"] = "preparing"
+        return
+    if line.startswith("[core]"):
+        job["core_phase"] = True
+        job["stage"] = "installing-core"
+        # No elapsed/estimate fake progress while a download is running: the
+        # measured download fraction is the only honest number here.
+        job["estimate_s"] = None
+        job["progress"] = max(float(job.get("progress") or 0.0), 0.01)
+        return
+    if job.get("core_phase"):
+        fraction = None
+        m = _DOWNLOAD_RE.search(line)
+        if m:
+            try:
+                done = float(m.group(1)) * _DOWNLOAD_UNITS[m.group(2).upper()]
+                total = float(m.group(3)) * _DOWNLOAD_UNITS[m.group(4).upper()]
+                if total > 0:
+                    fraction = done / total
+            except (KeyError, ValueError):
+                fraction = None
+        if fraction is None:
+            pm = _PERCENT_RE.search(line)
+            if pm:
+                fraction = int(pm.group(1)) / 100.0
+        if fraction is not None:
+            # One core install is several tool downloads. Count completed
+            # files (a 100% line) so the bar keeps moving across them instead
+            # of freezing at the first file's cap.
+            prev = float(job.get("core_file_frac") or 0.0)
+            files = int(job.get("core_files") or 0)
+            if fraction >= 0.99 and prev < 0.99:
+                files += 1
+            job["core_files"] = files
+            job["core_file_frac"] = fraction
+            job["progress"] = max(
+                float(job.get("progress") or 0.0),
+                min(0.33, 0.02 + 0.035 * files + 0.25 * fraction),
+            )
+            job["stage"] = "installing-core"
+        return
+
     match = _NINJA_PROGRESS_RE.match(line)
     if match:
         done, total = int(match.group(1)), int(match.group(2))
@@ -371,8 +439,14 @@ def _scan_progress(line: str, job: dict[str, Any]) -> None:
         elif total * 4 < biggest:
             return
         # Held below 1.0 — ninja hits [512/512] well before esptool has
-        # produced the image the user is actually waiting for.
-        fraction = min(0.97, done / total)
+        # produced the image the user is actually waiting for. When a core
+        # install already filled the first third of the bar, the compile owns
+        # the rest so it never collapses back to 0.
+        raw = min(1.0, done / total)
+        if job.get("core_base"):
+            fraction = min(0.98, 0.35 + 0.63 * raw)
+        else:
+            fraction = min(0.97, raw)
         # Never walk backwards: a bar that retreats reads as a bug even when
         # the underlying number is honest.
         job["progress"] = max(float(job.get("progress") or 0.0), fraction)
@@ -1031,6 +1105,27 @@ async def _run_compile(
         allowed_libraries, owner_id = scope
 
     pure_idf = request.language == "espidf"
+    # Lean build: no ESP-IDF in the bundle. Install it on first ESP32 use
+    # (opt-in with VELXIO_AUTO_ESP_INSTALL=1) and stream the download into the
+    # same progress card as a core install.
+    if request.board_fqbn.startswith("esp32:") and not espidf_compiler.available:
+        from app.services import esp_installer
+        if esp_installer.is_installed():
+            esp_installer.apply_env()
+            espidf_compiler.__init__()
+        elif os.environ.get("VELXIO_AUTO_ESP_INSTALL") == "1":
+            ok, err = await asyncio.to_thread(esp_installer.install, progress_callback)
+            if not ok:
+                return CompileResponse(
+                    success=False,
+                    stdout="",
+                    stderr="",
+                    error=f"ESP-IDF install failed: {err}",
+                )
+            if progress_callback:
+                progress_callback("[core] done\n")
+            espidf_compiler.__init__()
+
     if pure_idf and not request.board_fqbn.startswith("esp32:"):
         return CompileResponse(
             success=False,
@@ -1087,7 +1182,9 @@ async def _run_compile(
         )
 
     # AVR, RP2040, and ESP32 fallback: use arduino-cli
-    core_status = await arduino_cli.ensure_core_for_board(request.board_fqbn)
+    core_status = await arduino_cli.ensure_core_for_board(
+        request.board_fqbn, progress_callback=progress_callback
+    )
     core_log = core_status.get("log", "")
     if core_status.get("needed") and not core_status.get("installed"):
         return CompileResponse(
@@ -1096,6 +1193,8 @@ async def _run_compile(
             stderr=core_log,
             error=f"Failed to install required core: {core_status.get('core_id')}",
         )
+    if core_status.get("needed") and progress_callback:
+        progress_callback("[core] done\n")
 
     # AVR / RP2040 / ATTiny path. `board_options` is accepted for API
     # symmetry but currently ignored — those toolchains don't expose the

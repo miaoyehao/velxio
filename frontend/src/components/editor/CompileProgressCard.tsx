@@ -127,6 +127,7 @@ function summarize(entries: CompileProgressEntry[]) {
   }, 'low');
 
   const lastLine = entries.find((e) => e.lastLine)?.lastLine ?? '';
+  const installing = entries.some((e) => e.stage === 'installing-core');
 
   // Freeze the clock at the last completion. Without this the timer kept
   // running through the 1600 ms linger, so the final "Compiled successfully"
@@ -143,6 +144,7 @@ function summarize(entries: CompileProgressEntry[]) {
     failed,
     progress,
     determinate,
+    installing,
     load,
     lastLine,
     priority: entries.some((e) => e.priority),
@@ -191,7 +193,12 @@ export function CompileProgressCard({ onShowOutput, inEditor }: CompileProgressC
       : t('editor.compileProgress.done', 'Compiled successfully')
     : s.allQueued
       ? t('editor.compileProgress.queued', 'Waiting for a build slot...')
-      : s.boardCount > 1
+      : s.installing
+        ? t(
+            'editor.compileProgress.installing',
+            'Installing toolchain (first use)...',
+          )
+        : s.boardCount > 1
         ? t('editor.compileProgress.compilingBoards', {
             count: s.boardCount,
             defaultValue: 'Compiling {{count}} boards...',
