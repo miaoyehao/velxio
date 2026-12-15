@@ -212,3 +212,6 @@ backend/app/services/qemu-roms/
 backend/app/services/esp32-v3-rom*.bin
 backend/app/services/esp32c3-rom.bin
 backend/app/services/esp32s3_rev0_rom.bin
+
+packaging/velxio-macos-deps.tar.gz
+packaging/*.part-*

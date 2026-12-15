@@ -1,0 +1,109 @@
+name: Desktop macOS Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: 'Build flavor'
+        type: choice
+        options: [lean, full]
+        default: lean
+      tag:
+        description: 'Release tag to create/update (optional)'
+        type: string
+        default: ''
+  push:
+    tags:
+      - 'desktop-v*'
+
+permissions:
+  contents: write
+
+env:
+  DEPS_URL: https://github.com/miaoyehao/velxio/releases/download/v1.0.0-deps/velxio-macos-deps.tar.gz
+
+jobs:
+  lean:
+    if: github.event_name != 'workflow_dispatch' || inputs.flavor == 'lean'
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v5
+      - name: Python 3.12 runtime + backend venv
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 backend/venv
+          uv pip install --python backend/venv/bin/python -r backend/requirements.txt
+      - name: Frontend build
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build:docker
+      - name: QEMU libs + ROMs + glib deps + arduino-cli
+        run: |
+          curl -fsSL -o /tmp/deps.tgz "$DEPS_URL"
+          mkdir -p /tmp/deps
+          tar -xzf /tmp/deps.tgz -C /tmp/deps
+          cp /tmp/deps/libqemu/*.dylib backend/app/services/
+          cp /tmp/deps/roms/*.bin backend/app/services/
+          mkdir -p "$HOME/.local/rhv-build/lib" "$HOME/.local/bin"
+          cp /tmp/deps/lib/*.dylib "$HOME/.local/rhv-build/lib/"
+          curl -fsSL https://github.com/arduino/arduino-cli/releases/download/v1.6.0/arduino-cli_1.6.0_macOS_64bit.tar.gz | tar -xz -C /tmp arduino-cli
+          mv /tmp/arduino-cli "$HOME/.local/bin/arduino-cli"
+          chmod +x "$HOME/.local/bin/arduino-cli"
+      - name: Build app + DMG
+        run: |
+          export PY_SRC="$(dirname "$(dirname "$(uv python find 3.12)")")"
+          echo "PY_SRC=$PY_SRC"
+          cd packaging
+          INCLUDE_ARDUINO15=0 INCLUDE_ESP_IDF=0 APP="$PWD/Velxio-Full.app" ./build-selfcontained.sh
+          ./build-dmg.sh "$PWD/Velxio-Full.app" "$PWD/Velxio.dmg"
+          mv Velxio.dmg Velxio-1.0.0-macos-x86_64-lean.dmg
+          shasum -a 256 Velxio-1.0.0-macos-x86_64-lean.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Velxio-macOS-lean
+          path: packaging/Velxio-1.0.0-macos-x86_64-lean.dmg
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: packaging/Velxio-1.0.0-macos-x86_64-lean.dmg
+
+  full:
+    if: github.event_name == 'workflow_dispatch' && inputs.flavor == 'full'
+    # Full build needs the local Arduino15 / ESP-IDF / Espressif toolchains
+    # (~10 GB) and ~25 GB scratch space: run it on a self-hosted Mac runner
+    # registered with the labels self-hosted + macOS.
+    runs-on: [self-hosted, macOS]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Frontend build
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build:docker
+      - name: Build full app + DMG (split into 2 parts for the 2 GB asset limit)
+        run: |
+          cd packaging
+          INCLUDE_ARDUINO15=1 INCLUDE_ESP_IDF=1 APP="$PWD/Velxio-Full.app" ./build-selfcontained.sh
+          ./build-dmg.sh "$PWD/Velxio-Full.app" "$PWD/Velxio-Full.dmg"
+          rm -f Velxio-Full.dmg.part-*
+          split -b 1500m Velxio-Full.dmg Velxio-Full.dmg.part-
+          shasum -a 256 Velxio-Full.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Velxio-macOS-full
+          path: |
+            packaging/Velxio-Full.dmg.part-*
+            packaging/Velxio-Full.dmg
+      - name: Attach to release
+        if: inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: packaging/Velxio-Full.dmg.part-*
